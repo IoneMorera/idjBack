@@ -1,7 +1,7 @@
 const supabase = require('../database');
 const { getEventById, getUserInscription, isInscrito } = require('../utils/foodAccess');
 const { isStaff, developerPreview } = require('../utils/access');
-const { fetchCollection, searchGames } = require('../services/bgg');
+const { fetchCollection, searchGames, fetchThingImages } = require('../services/bgg');
 const { schemaErrorMessage } = require('../utils/schema');
 
 function normalizeName(value) {
@@ -51,6 +51,26 @@ async function assertGamesAccess(user, eventId, { write = false } = {}) {
     throw httpError('Debes estar inscrito con estado Inscrito para ver los juegos', 403);
   }
   return event;
+}
+
+async function attachMissingRequestImages(requests) {
+  const missing = requests.filter((request) => request.bgg_id && !request.image_url);
+  if (!missing.length) return;
+  try {
+    const images = await fetchThingImages(missing.map((request) => request.bgg_id));
+    await Promise.all(missing.map(async (request) => {
+      const image = images.get(String(request.bgg_id));
+      if (!image) return;
+      request.image_url = image;
+      const { error } = await supabase
+        .from('event_game_requests')
+        .update({ image_url: image })
+        .eq('id', request.id);
+      if (error) console.error('No se pudo guardar la carátula de la petición:', error);
+    }));
+  } catch (error) {
+    console.error('No se pudieron cargar las carátulas de las peticiones:', error);
+  }
 }
 
 async function loadBoard(eventId, userId) {
@@ -123,6 +143,8 @@ async function loadBoard(eventId, userId) {
       bringers,
     };
   });
+
+  await attachMissingRequestImages(requests);
 
   const broughtIds = new Set(games.filter((game) => game.user?.id === userId && game.bgg_id).map((game) => String(game.bgg_id)));
   const collection = (collectionResult.data || []).map((row) => ({
