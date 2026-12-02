@@ -14,7 +14,7 @@ function authMiddleware(req, res, next) {
     req.user = decoded;
     next();
   } catch (error) {
-    return res.status(401).json({ message: 'Token inválido o expirado' });
+    return res.status(401).json({ message: 'Tu sesión ha caducado. Vuelve a iniciar sesión.' });
   }
 }
 

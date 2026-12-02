@@ -4,6 +4,7 @@ const dns = require('dns');
 const nodemailer = require('nodemailer');
 const {
   applyShortcodes,
+  expandConceptLiterals,
   buildShortcodeValues,
   defaultTemplate,
   getDefaultLogoUrl,
@@ -202,10 +203,11 @@ function applyBold(html) {
 }
 
 function renderBody(template, values) {
-  const escaped = escapeHtml(template);
+  const source = values || {};
+  const escaped = escapeHtml(expandConceptLiterals(template, source.conceptLiterals));
   const replaced = escaped.replace(/\[([a-z0-9_]+)\]/gi, (match, key) => {
-    const value = values[String(key).toLowerCase()];
-    if (value == null || value === '') return match;
+    const value = source[String(key).toLowerCase()];
+    if (typeof value !== 'string' || value === '') return match;
     return escapeHtml(value);
   });
   return replaced
