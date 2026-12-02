@@ -128,6 +128,11 @@ function parseCollection(xml) {
   return [...byId.values()];
 }
 
+function tagText(body, tag) {
+  const match = new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`).exec(body || '');
+  return match ? decodeXml(match[1]) : '';
+}
+
 function parseSearch(xml) {
   return parseItems(xml).map(({ attrs, body }) => {
     const type = attr(attrs, 'type');
@@ -147,16 +152,50 @@ function parseSearch(xml) {
   }).filter(Boolean).slice(0, 20);
 }
 
+function parseThingImages(xml) {
+  const images = new Map();
+  for (const { attrs, body } of parseItems(xml)) {
+    const id = attr(attrs, 'id');
+    if (!id) continue;
+    const raw = tagText(body, 'thumbnail') || tagText(body, 'image');
+    const image = raw.startsWith('//') ? `https:${raw}` : raw;
+    if (image) images.set(id, image);
+  }
+  return images;
+}
+
 async function fetchCollection(username) {
   const url = `${BGG_API}/collection?username=${encodeURIComponent(username)}&own=1&subtype=boardgame&excludesubtype=boardgameexpansion&stats=0`;
   const xml = await fetchBgg(url);
   return parseCollection(xml);
 }
 
+async function fetchThingImages(ids) {
+  const images = new Map();
+  const unique = [...new Set(ids.map((id) => String(id || '').trim()).filter(Boolean))];
+  for (let index = 0; index < unique.length; index += 20) {
+    const chunk = unique.slice(index, index + 20);
+    const xml = await fetchBgg(`${BGG_API}/thing?id=${encodeURIComponent(chunk.join(','))}`, 2);
+    for (const [id, image] of parseThingImages(xml)) images.set(id, image);
+  }
+  return images;
+}
+
 async function searchGames(query) {
   const url = `${BGG_API}/search?query=${encodeURIComponent(query)}&type=boardgame`;
   const xml = await fetchBgg(url, 2);
-  return parseSearch(xml);
+  const results = parseSearch(xml);
+  if (!results.length) return results;
+
+  try {
+    const images = await fetchThingImages(results.map((game) => game.bgg_id));
+    return results.map((game) => ({
+      ...game,
+      image_url: images.get(String(game.bgg_id)) || null,
+    }));
+  } catch {
+    return results.map((game) => ({ ...game, image_url: null }));
+  }
 }
 
-module.exports = { fetchCollection, searchGames };
+module.exports = { fetchCollection, searchGames, fetchThingImages };
