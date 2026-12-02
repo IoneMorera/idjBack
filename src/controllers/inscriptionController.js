@@ -1,5 +1,6 @@
 const supabase = require('../database');
 const { sendEmailsForTransition, sendInscriptionEmails } = require('../services/emailService');
+const { desgloseFromTariff, loadConceptShortcodes } = require('../utils/emailTemplate');
 const { HOTEL_PAYMENT_BLOCK, HOTEL_PAYMENT_LABEL, pagoHotelFromValues, setHotelPayment } = require('../utils/hotelPayment');
 const {
   FIRST_PAYMENT_LABEL,
@@ -89,8 +90,14 @@ async function camposFromStored(eventId, inscriptionId) {
 async function sendStateChangeEmail(current, nextState) {
   const event = current.events || {};
   let campos = [];
+  let conceptos = [];
   try {
-    campos = await camposFromStored(current.event_id, current.id);
+    const [stored, concepts] = await Promise.all([
+      camposFromStored(current.event_id, current.id),
+      loadConceptShortcodes(current.event_id),
+    ]);
+    campos = stored;
+    conceptos = concepts.map((concept) => concept.label);
   } catch (formError) {
     console.error('No se pudieron leer los campos para el correo:', formError.message);
   }
@@ -113,6 +120,8 @@ async function sendStateChangeEmail(current, nextState) {
       tarifa: current.event_tariffs?.nombre || '',
       precio: current.event_tariffs?.precio_total != null ? formatPrice(current.event_tariffs.precio_total) : '',
       campos,
+      desglose: desgloseFromTariff(current.event_tariffs),
+      conceptos,
     },
   );
 }
@@ -243,7 +252,7 @@ exports.createInscription = async (req, res) => {
     const { data: inscription, error } = await supabase
       .from('inscriptions')
       .insert(insertData)
-      .select(`*, inscription_states ( nombre ), event_tariffs ( id, nombre, precio_total )`)
+      .select(`*, inscription_states ( nombre ), event_tariffs ( id, nombre, precio_total, event_tariff_items ( concepto, importe ) )`)
       .single();
 
     if (error) throw error;
@@ -276,6 +285,7 @@ exports.createInscription = async (req, res) => {
     const eventName = `${event.nombre} - ${event.mes} ${event.anio}`;
     const tarifa = flat.tariff_nombre || '';
     const precio = flat.tariff_precio != null ? formatPrice(flat.tariff_precio) : '';
+    const desglose = desgloseFromTariff(inscription.event_tariffs);
 
     res.status(201).json({
       message: 'Inscripción realizada correctamente. Recibirás un email de confirmación.',
@@ -284,8 +294,14 @@ exports.createInscription = async (req, res) => {
 
     void (async () => {
       let campos = [];
+      let conceptos = [];
       try {
-        campos = await inscriptionFormFields(eventId, dynamicFields);
+        const [stored, concepts] = await Promise.all([
+          inscriptionFormFields(eventId, dynamicFields),
+          loadConceptShortcodes(event.id),
+        ]);
+        campos = stored;
+        conceptos = concepts.map((concept) => concept.label);
       } catch (formError) {
         console.error('No se pudieron leer los campos para el correo:', formError.message);
       }
@@ -304,6 +320,8 @@ exports.createInscription = async (req, res) => {
         tarifa,
         precio,
         campos,
+        desglose,
+        conceptos,
       });
     })().catch((emailError) => {
       console.error('Error al enviar correos de inscripción:', emailError);
@@ -448,7 +466,7 @@ exports.updateInscriptionState = async (req, res) => {
         inscription_states ( nombre ),
         events ( id, nombre, mes, anio ),
         users ( username ),
-        event_tariffs ( id, nombre, precio_total )
+        event_tariffs ( id, nombre, precio_total, event_tariff_items ( concepto, importe ) )
       `)
       .eq('id', id)
       .maybeSingle();

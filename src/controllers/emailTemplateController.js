@@ -6,8 +6,10 @@ const {
   DEFAULT_SUBJECT,
   DEFAULT_TITLE,
   createEmailRecord,
+  desgloseFromTariff,
   getDefaultLogoUrl,
   getEmailById,
+  loadConceptShortcodes,
   loadEmails,
   sampleValues,
   saveEmails,
@@ -70,9 +72,10 @@ function summarize(email) {
 }
 
 async function presentEmail(eventId, email) {
-  const [event, fields, defaultLogo] = await Promise.all([
+  const [event, fields, concepts, defaultLogo] = await Promise.all([
     loadEvent(eventId),
     loadFormFields(eventId),
+    loadConceptShortcodes(eventId),
     getDefaultLogoUrl(),
   ]);
   if (!event || !email) return null;
@@ -83,7 +86,7 @@ async function presentEmail(eventId, email) {
       logo_url: email.logo_url || null,
     },
     default_logo_url: defaultLogo,
-    shortcodes: shortcodeCatalog(fields),
+    shortcodes: shortcodeCatalog(fields, concepts),
   };
 }
 
@@ -290,8 +293,11 @@ exports.preview = async (req, res) => {
     if (!event) return res.status(404).json({ message: 'Evento no encontrado' });
     const email = await getEmailById(req.params.eventId, req.params.emailId);
     if (!email) return res.status(404).json({ message: 'Correo no encontrado' });
-    const fields = await loadFormFields(req.params.eventId);
-    const values = sampleValues(event, fields);
+    const [fields, concepts] = await Promise.all([
+      loadFormFields(req.params.eventId),
+      loadConceptShortcodes(req.params.eventId),
+    ]);
+    const values = sampleValues(event, fields, concepts);
     const defaultLogo = await getDefaultLogoUrl();
     const title = cleanText(req.body.title, 80) || DEFAULT_TITLE;
     const subject = cleanText(req.body.subject, 180) || DEFAULT_SUBJECT;
@@ -346,13 +352,14 @@ exports.sendTemplate = async (req, res) => {
       return res.status(400).json({ message: 'Puedes enviar el correo a 200 usuarios como máximo cada vez' });
     }
 
-    const [{ data: users, error: usersError }, { data: inscriptions, error: inscriptionsError }] = await Promise.all([
+    const [{ data: users, error: usersError }, { data: inscriptions, error: inscriptionsError }, concepts] = await Promise.all([
       supabase.from('users').select('id, username, nombre, apellidos, email, telefono').in('id', userIds),
       supabase
         .from('inscriptions')
-        .select('*, inscription_states ( nombre ), event_tariffs ( nombre, precio_total )')
+        .select('*, inscription_states ( nombre ), event_tariffs ( nombre, precio_total, event_tariff_items ( concepto, importe ) )')
         .eq('event_id', event.id)
         .in('user_id', userIds),
+      loadConceptShortcodes(event.id),
     ]);
     if (usersError) throw usersError;
     if (inscriptionsError) throw inscriptionsError;
@@ -389,6 +396,8 @@ exports.sendTemplate = async (req, res) => {
           tarifa,
           precio,
           campos,
+          desglose: desgloseFromTariff(inscription?.event_tariffs),
+          conceptos: concepts.map((concept) => concept.label),
         });
         sent += 1;
       } catch (sendError) {
