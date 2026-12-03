@@ -1,8 +1,25 @@
+const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const supabase = require('../database');
 const { uploadProfilePhoto, saveToDisk } = require('../utils/profilePhoto');
-const { sendRegistrationEmail } = require('../services/emailService');
+const { sendRegistrationEmail, sendPasswordResetEmail } = require('../services/emailService');
+
+const RESET_TOKEN_EXPIRES = '1h';
+const INVALID_RESET_LINK = 'El enlace no es válido o ha caducado. Solicita uno nuevo.';
+
+function passwordFingerprint(passwordHash) {
+  return crypto.createHash('sha256').update(String(passwordHash)).digest('hex').slice(0, 32);
+}
+
+function frontendBaseUrl() {
+  const origins = (process.env.FRONTEND_URL || 'http://localhost:5173')
+    .split(',')
+    .map((origin) => origin.trim().replace(/\/$/, ''))
+    .filter(Boolean);
+  const publicOrigin = origins.find((origin) => origin.startsWith('https://'));
+  return publicOrigin || origins[0] || 'http://localhost:5173';
+}
 
 const USER_SELECT = 'id, username, nombre, apellidos, email, telefono, foto, role, created_at';
 const USER_SELECT_WITH_BGG = `${USER_SELECT}, bgg_username`;
@@ -113,6 +130,101 @@ exports.login = async (req, res) => {
   } catch (error) {
     console.error('Error en login:', error);
     res.status(500).json({ message: 'Error interno del servidor' });
+  }
+};
+
+exports.forgotPassword = async (req, res) => {
+  const genericMessage = 'Si hay una cuenta con ese correo, te hemos enviado un enlace para restablecer la contraseña. Revisa también la carpeta de spam.';
+  try {
+    const email = String(req.body?.email || '').trim();
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailRegex.test(email)) {
+      return res.status(400).json({ message: 'El formato del correo electrónico no es válido' });
+    }
+
+    const escaped = email.replace(/[%_\\]/g, '\\$&');
+    const { data: user, error } = await supabase
+      .from('users')
+      .select('id, email, nombre, password')
+      .ilike('email', escaped)
+      .maybeSingle();
+
+    if (error) throw error;
+    if (!user) return res.json({ message: genericMessage });
+
+    const token = jwt.sign(
+      { id: user.id, purpose: 'password-reset', fp: passwordFingerprint(user.password) },
+      process.env.JWT_SECRET,
+      { expiresIn: RESET_TOKEN_EXPIRES },
+    );
+    const resetUrl = `${frontendBaseUrl()}/restablecer-contrasena?token=${encodeURIComponent(token)}`;
+
+    try {
+      await sendPasswordResetEmail({
+        email: user.email,
+        nombre: user.nombre,
+        resetUrl,
+      });
+    } catch (emailError) {
+      console.error('No se pudo enviar el correo de recuperación:', emailError);
+      return res.status(500).json({ message: 'No se pudo enviar el correo. Inténtalo de nuevo en unos minutos.' });
+    }
+
+    return res.json({ message: genericMessage });
+  } catch (error) {
+    console.error('Error al solicitar recuperación de contraseña:', error);
+    return res.status(500).json({ message: 'Error interno del servidor' });
+  }
+};
+
+exports.resetPassword = async (req, res) => {
+  try {
+    const { token, newPassword, newPasswordConfirm } = req.body;
+
+    if (!token || !newPassword || !newPasswordConfirm) {
+      return res.status(400).json({ message: 'Todos los campos son obligatorios' });
+    }
+    if (newPassword !== newPasswordConfirm) {
+      return res.status(400).json({ message: 'Las contraseñas no coinciden' });
+    }
+    if (newPassword.length < 6) {
+      return res.status(400).json({ message: 'La contraseña debe tener al menos 6 caracteres' });
+    }
+
+    let payload;
+    try {
+      payload = jwt.verify(token, process.env.JWT_SECRET);
+    } catch {
+      return res.status(400).json({ message: INVALID_RESET_LINK });
+    }
+
+    if (payload.purpose !== 'password-reset' || !payload.id) {
+      return res.status(400).json({ message: INVALID_RESET_LINK });
+    }
+
+    const { data: user, error } = await supabase
+      .from('users')
+      .select('id, password')
+      .eq('id', payload.id)
+      .maybeSingle();
+
+    if (error) throw error;
+    if (!user || payload.fp !== passwordFingerprint(user.password)) {
+      return res.status(400).json({ message: INVALID_RESET_LINK });
+    }
+
+    const hashedPassword = bcrypt.hashSync(newPassword, 10);
+    const { error: updateError } = await supabase
+      .from('users')
+      .update({ password: hashedPassword })
+      .eq('id', user.id);
+
+    if (updateError) throw updateError;
+
+    return res.json({ message: 'Contraseña actualizada. Ya puedes iniciar sesión.' });
+  } catch (error) {
+    console.error('Error al restablecer contraseña:', error);
+    return res.status(500).json({ message: 'Error interno del servidor' });
   }
 };
 

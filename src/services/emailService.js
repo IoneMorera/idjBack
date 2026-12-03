@@ -473,6 +473,54 @@ function renderRegistrationEmail({ username, nombre, apellidos, email, telefono,
     `, { title: 'Ludo VyP', logoUrl });
 }
 
+function renderPasswordResetEmail({ nombre, resetUrl, logoUrl }) {
+  const safeUrl = escapeHtml(resetUrl);
+  const greeting = nombre ? `Hola ${escapeHtml(nombre)}.` : 'Hola.';
+  return emailWrapper(`
+      <h2 style="color: #1c1410; margin-top: 0;">Recuperar contraseña</h2>
+      <p style="color: #44403c; font-size: 16px; line-height: 1.6;">
+        ${greeting} Hemos recibido una solicitud para restablecer la contraseña de tu cuenta.
+      </p>
+      <p style="text-align: center; margin: 28px 0;">
+        <a href="${safeUrl}" style="display: inline-block; background-color: #f97316; color: #1c1410; text-decoration: none; font-weight: 700; padding: 12px 22px; border-radius: 8px;">
+          Elegir una nueva contraseña
+        </a>
+      </p>
+      <p style="color: #78716c; font-size: 14px; line-height: 1.6;">
+        El enlace caduca en 1 hora. Si no has pedido este cambio, ignora este mensaje: tu contraseña seguirá siendo la misma.
+      </p>
+      <p style="color: #78716c; font-size: 13px; line-height: 1.6; word-break: break-all;">
+        Si el botón no funciona, copia este enlace en el navegador:<br>
+        <a href="${safeUrl}" style="color: #c2410c;">${safeUrl}</a>
+      </p>
+    `, { title: 'Ludo VyP', logoUrl });
+}
+
+async function sendPasswordResetEmail(user) {
+  let logoUrl = null;
+  try {
+    logoUrl = await getDefaultLogoUrl();
+  } catch (error) {
+    console.error('No se pudo cargar el logo del correo de recuperación:', error.message);
+  }
+  const subject = 'Recuperar contraseña - Ludo VyP';
+  try {
+    await sendMail({
+      to: user.email,
+      subject,
+      html: renderPasswordResetEmail({ ...user, logoUrl }),
+    });
+  } catch (error) {
+    await recordEmailFailure({
+      source: 'Recuperación de contraseña',
+      recipient: user.email,
+      subject,
+      error,
+    });
+    throw error;
+  }
+}
+
 async function sendRegistrationEmail(user) {
   let logoUrl = null;
   try {
@@ -524,6 +572,7 @@ module.exports = {
   sendEmailsForTransition,
   sendStoredTemplate,
   sendRegistrationEmail,
+  sendPasswordResetEmail,
   renderAdminInscriptionEmail,
   renderUserInscriptionEmail,
   // Compatibilidad con código anterior
