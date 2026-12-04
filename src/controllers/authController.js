@@ -4,6 +4,7 @@ const jwt = require('jsonwebtoken');
 const supabase = require('../database');
 const { uploadProfilePhoto, saveToDisk } = require('../utils/profilePhoto');
 const { sendRegistrationEmail, sendPasswordResetEmail } = require('../services/emailService');
+const { requestMeta, recordAuthLog } = require('../services/authLogs');
 
 const RESET_TOKEN_EXPIRES = '1h';
 const INVALID_RESET_LINK = 'El enlace no es válido o ha caducado. Solicita uno nuevo.';
@@ -102,12 +103,45 @@ exports.register = async (req, res) => {
   }
 };
 
-exports.login = async (req, res) => {
-  try {
-    const { email, password } = req.body;
+function exactServerError(responseMessage, cause) {
+  if (!cause) return responseMessage;
+  const parts = [cause.code, cause.message, cause.details, cause.hint]
+    .map((part) => (part == null ? '' : String(part).trim()))
+    .filter(Boolean);
+  const internal = [...new Set(parts)].join(' — ');
+  if (!internal || internal === responseMessage) return responseMessage;
+  return `${responseMessage}\n${internal}`;
+}
 
-    if (!email || !password) {
-      return res.status(400).json({ message: 'Correo y contraseña son obligatorios' });
+async function unknownEmailDetail(email) {
+  const notes = [];
+  if (email !== email.trim()) notes.push('El correo incluye espacios al inicio o al final.');
+  const trimmed = email.trim();
+  if (!trimmed) return notes.join(' ') || null;
+
+  try {
+    const escaped = trimmed.replace(/[%_\\]/g, '\\$&');
+    const { data } = await supabase.from('users').select('email').ilike('email', escaped).maybeSingle();
+    if (data && data.email !== email) {
+      notes.push(`Hay una cuenta con el correo «${data.email}», distinto del escrito.`);
+    }
+  } catch (error) {
+    console.error('No se pudo contrastar el correo del acceso:', error.message);
+  }
+
+  return notes.join(' ') || null;
+}
+
+exports.login = async (req, res) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const meta = requestMeta(req);
+
+  try {
+    if (!email.trim() || !password) {
+      const message = 'Correo y contraseña son obligatorios';
+      await recordAuthLog({ ...meta, email, success: false, outcome: 'missing_fields', error: message });
+      return res.status(400).json({ message });
     }
 
     const { data: user, error } = await supabase
@@ -115,13 +149,39 @@ exports.login = async (req, res) => {
 
     if (error) throw error;
     if (!user) {
-      return res.status(401).json({ message: 'Credenciales incorrectas' });
+      const message = 'Credenciales incorrectas';
+      await recordAuthLog({
+        ...meta,
+        email,
+        success: false,
+        outcome: 'unknown_email',
+        detail: await unknownEmailDetail(email),
+        error: message,
+      });
+      return res.status(401).json({ message });
     }
 
     const isPasswordValid = bcrypt.compareSync(password, user.password);
     if (!isPasswordValid) {
-      return res.status(401).json({ message: 'Credenciales incorrectas' });
+      const message = 'Credenciales incorrectas';
+      await recordAuthLog({
+        ...meta,
+        email: user.email,
+        userId: user.id,
+        success: false,
+        outcome: 'wrong_password',
+        error: message,
+      });
+      return res.status(401).json({ message });
     }
+
+    await recordAuthLog({
+      ...meta,
+      email: user.email,
+      userId: user.id,
+      success: true,
+      outcome: 'success',
+    });
 
     const token = generateToken(user);
     const { password: _, ...userWithoutPassword } = user;
@@ -129,7 +189,15 @@ exports.login = async (req, res) => {
     res.json({ message: 'Inicio de sesión exitoso', user: userWithoutPassword, token });
   } catch (error) {
     console.error('Error en login:', error);
-    res.status(500).json({ message: 'Error interno del servidor' });
+    const message = 'Error interno del servidor';
+    await recordAuthLog({
+      ...meta,
+      email,
+      success: false,
+      outcome: 'server_error',
+      error: exactServerError(message, error),
+    });
+    res.status(500).json({ message });
   }
 };
 

@@ -25,4 +25,11 @@ function adminMiddleware(req, res, next) {
   next();
 }
 
-module.exports = { authMiddleware, adminMiddleware };
+function developerMiddleware(req, res, next) {
+  if (req.user.role !== 'desarrollador') {
+    return res.status(403).json({ message: 'Acceso denegado. Se requiere rol de desarrollador' });
+  }
+  next();
+}
+
+module.exports = { authMiddleware, adminMiddleware, developerMiddleware };
