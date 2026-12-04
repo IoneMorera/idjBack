@@ -17,6 +17,7 @@ const publicRoutes = require('./routes/public');
 const siteRoutes = require('./routes/site');
 const pageRoutes = require('./routes/pages');
 const emailFailureRoutes = require('./routes/emailFailures');
+const authLogRoutes = require('./routes/authLogs');
 const { shouldRedirectMissingUpload, missingUploadRedirectUrl } = require('./utils/profilePhoto');
 
 const app = express();
@@ -73,6 +74,7 @@ app.use('/api/public', publicRoutes);
 app.use('/api/site', siteRoutes);
 app.use('/api/pages', pageRoutes);
 app.use('/api/email-failures', emailFailureRoutes);
+app.use('/api/auth-logs', authLogRoutes);
 
 app.listen(PORT, () => {
   console.log(`Servidor IDJ Backend ejecutándose en http://localhost:${PORT}`);
