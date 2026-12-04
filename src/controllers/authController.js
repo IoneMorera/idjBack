@@ -62,12 +62,12 @@ exports.register = async (req, res) => {
       return res.status(400).json({ message: 'El formato del correo electrónico no es válido' });
     }
 
-    const { data: existingByEmail } = await supabase
-      .from('users').select('id').eq('email', email).maybeSingle();
+    const { matches: existingByEmail, error: existingEmailError } = await findUsersByEmail(email, 'id');
+    if (existingEmailError) throw existingEmailError;
     const { data: existingByUsername } = await supabase
       .from('users').select('id').eq('username', username).maybeSingle();
 
-    if (existingByEmail || existingByUsername) {
+    if (existingByEmail.length || existingByUsername) {
       return res.status(409).json({ message: 'Ya existe un usuario con ese correo o nombre de usuario' });
     }
 
@@ -75,7 +75,7 @@ exports.register = async (req, res) => {
 
     const { data: newUser, error } = await supabase
       .from('users')
-      .insert({ username, nombre, apellidos, email, telefono: telefono || null, password: hashedPassword, role: 'usuario' })
+      .insert({ username, nombre, apellidos, email: email.trim(), telefono: telefono || null, password: hashedPassword, role: 'usuario' })
       .select(USER_SELECT)
       .single();
 
@@ -102,6 +102,21 @@ exports.register = async (req, res) => {
     res.status(500).json({ message: 'Error interno del servidor' });
   }
 };
+
+function escapeLike(value) {
+  return String(value).replace(/[%_\\]/g, '\\$&');
+}
+
+async function findUsersByEmail(email, columns) {
+  const trimmed = String(email || '').trim();
+  if (!trimmed) return { matches: [], error: null };
+  const { data, error } = await supabase
+    .from('users')
+    .select(columns)
+    .ilike('email', escapeLike(trimmed))
+    .limit(5);
+  return { matches: data || [], error };
+}
 
 function exactServerError(responseMessage, cause) {
   if (!cause) return responseMessage;
@@ -144,10 +159,22 @@ exports.login = async (req, res) => {
       return res.status(400).json({ message });
     }
 
-    const { data: user, error } = await supabase
-      .from('users').select('*').eq('email', email).maybeSingle();
-
+    const { matches, error } = await findUsersByEmail(email, '*');
     if (error) throw error;
+    const trimmedEmail = email.trim();
+    const user = matches.find((item) => item.email === trimmedEmail) || (matches.length === 1 ? matches[0] : null);
+    if (matches.length > 1 && !user) {
+      const message = 'Credenciales incorrectas';
+      await recordAuthLog({
+        ...meta,
+        email,
+        success: false,
+        outcome: 'unknown_email',
+        detail: 'Hay varias cuentas con ese correo en distinta capitalización.',
+        error: message,
+      });
+      return res.status(401).json({ message });
+    }
     if (!user) {
       const message = 'Credenciales incorrectas';
       await recordAuthLog({
