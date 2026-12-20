@@ -625,6 +625,65 @@ exports.updateFirstPayment = async (req, res) => {
   }
 };
 
+const EVENT_USER_TABLES = [
+  'event_food_order_items',
+  'event_food_payments',
+  'event_extra_food_payments',
+  'event_manual_food_orders',
+  'event_manual_food_requests',
+  'event_snack_orders',
+  'event_snack_requests',
+  'event_games',
+  'event_game_requests',
+];
+
+exports.deleteInscription = async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    const { data: inscription, error: findError } = await supabase
+      .from('inscriptions')
+      .select('id, event_id, user_id')
+      .eq('id', id)
+      .maybeSingle();
+    if (findError) throw findError;
+    if (!inscription) {
+      return res.status(404).json({ message: 'Inscripción no encontrada' });
+    }
+
+    const { data: rooms, error: roomsError } = await supabase
+      .from('event_rooms')
+      .select('id')
+      .eq('event_id', inscription.event_id);
+    if (roomsError) throw roomsError;
+    const roomIds = (rooms || []).map((room) => room.id);
+    if (roomIds.length > 0) {
+      const { error: roomError } = await supabase
+        .from('event_room_assignments')
+        .delete()
+        .in('room_id', roomIds)
+        .eq('user_id', inscription.user_id);
+      if (roomError) throw roomError;
+    }
+
+    const results = await Promise.all(EVENT_USER_TABLES.map((table) => supabase
+      .from(table)
+      .delete()
+      .eq('event_id', inscription.event_id)
+      .eq('user_id', inscription.user_id)));
+    const failed = results.find((result) => result.error);
+    if (failed) throw failed.error;
+
+    const { error } = await supabase.from('inscriptions').delete().eq('id', inscription.id);
+    if (error) throw error;
+
+    res.json({ message: 'Inscripción eliminada' });
+  } catch (error) {
+    console.error('Error al eliminar inscripción:', error);
+    res.status(500).json({ message: 'Error interno del servidor' });
+  }
+};
+
 exports.getAllInscriptions = async (req, res) => {
   try {
     const { eventId } = req.query;
