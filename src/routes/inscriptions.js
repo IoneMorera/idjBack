@@ -14,5 +14,6 @@ router.patch('/:id/state', authMiddleware, adminMiddleware, inscriptionControlle
 router.patch('/:id/tariff', authMiddleware, adminMiddleware, inscriptionController.updateInscriptionTariff);
 router.patch('/:id/hotel-payment', authMiddleware, adminMiddleware, inscriptionController.updateHotelPayment);
 router.patch('/:id/primer-pago', authMiddleware, adminMiddleware, inscriptionController.updateFirstPayment);
+router.delete('/:id', authMiddleware, adminMiddleware, inscriptionController.deleteInscription);
 
 module.exports = router;
