@@ -37,7 +37,8 @@ function parseProducts(html, category) {
       || chunk.match(/title="([^"]+)"/);
     const priceAttr = chunk.match(/data-price="([\d.]+)"/);
     const priceMatch = chunk.match(/([\d]+[.,]\d{2})\s*€/);
-    const imgMatch = chunk.match(/src="([^"]+\.(?:jpg|jpeg|png|webp)[^"]*)"/i);
+    const imgMatch = chunk.match(/<picture[\s\S]*?<img[^>]+?\bsrc="([^"]+)"/i)
+      || chunk.match(/<img[^>]+?\bsrc="((?![^"]*lgfeaturesimages)[^"]+\.(?:jpg|jpeg|png|webp)[^"]*)"/i);
 
     if (!urlMatch || !nameMatch) continue;
 
