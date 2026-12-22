@@ -1,5 +1,5 @@
 const supabase = require('../database');
-const { fetchAllDishes, resolveProductIds } = require('../services/nococinomasCatalog');
+const { fetchAllDishes, resolveProductIds, extractIdFromUrl } = require('../services/nococinomasCatalog');
 const {
   getEventById,
   assertFoodOrderingEnabled,
@@ -35,6 +35,69 @@ exports.setFoodOrderingEnabled = async (req, res) => {
   }
 };
 
+/**
+ * Elimina los platos del evento que ya no están en la carta de NoCocinoMás y
+ * empareja los que siguen por número de producto (la web cambia sus URLs).
+ * Borrar un plato borra en cascada sus pedidos, así que los que tienen pedidos
+ * solo se desactivan. Los platos importados o manuales (sin URL http) no se tocan.
+ */
+async function removeDiscontinuedDishes(eventId, catalogDishes) {
+  const [{ data: existingRows, error: existingError }, { data: orderedRows, error: orderedError }] = await Promise.all([
+    supabase.from('event_food_dishes').select('id, external_url').eq('event_id', eventId),
+    supabase.from('event_food_order_items').select('dish_id').eq('event_id', eventId),
+  ]);
+  if (existingError) throw existingError;
+  if (orderedError) throw orderedError;
+
+  const hasOrders = new Set((orderedRows || []).map((r) => Number(r.dish_id)));
+  const catalogUrlById = new Map(catalogDishes.map((d) => [d.external_id, d.external_url]));
+  const rowByProduct = new Map();
+  const leftovers = [];
+
+  for (const row of existingRows || []) {
+    if (!/^https?:\/\//i.test(row.external_url || '')) continue;
+    const productId = extractIdFromUrl(row.external_url);
+    if (!productId || !catalogUrlById.has(productId)) {
+      leftovers.push(row);
+      continue;
+    }
+    const current = rowByProduct.get(productId);
+    if (!current) {
+      rowByProduct.set(productId, row);
+      continue;
+    }
+    const score = (r) => (hasOrders.has(r.id) ? 2 : 0) + (r.external_url === catalogUrlById.get(productId) ? 1 : 0);
+    if (score(row) > score(current)) {
+      rowByProduct.set(productId, row);
+      leftovers.push(current);
+    } else {
+      leftovers.push(row);
+    }
+  }
+
+  const toDelete = leftovers.filter((r) => !hasOrders.has(r.id)).map((r) => r.id);
+  const toDeactivate = leftovers.filter((r) => hasOrders.has(r.id));
+
+  for (let i = 0; i < toDelete.length; i += 200) {
+    const { error } = await supabase.from('event_food_dishes').delete().in('id', toDelete.slice(i, i + 200));
+    if (error) throw error;
+  }
+  if (toDeactivate.length > 0) {
+    const { error } = await supabase
+      .from('event_food_dishes')
+      .update({ active: false })
+      .in('id', toDeactivate.map((r) => r.id));
+    if (error) throw error;
+  }
+
+  return {
+    rowByProduct,
+    takenUrls: new Set(toDeactivate.map((r) => r.external_url)),
+    removed: toDelete.length,
+    keptWithOrders: toDeactivate.length,
+  };
+}
+
 exports.syncCatalog = async (req, res) => {
   const wantsStream = String(req.query.stream || '') === '1'
     || (req.headers.accept || '').includes('text/event-stream');
@@ -61,7 +124,6 @@ exports.syncCatalog = async (req, res) => {
     }
 
     const dishes = await fetchAllDishes((progress) => sendEvent(progress));
-    const externalUrls = dishes.map((d) => d.external_url);
 
     sendEvent({
       phase: 'saving',
@@ -70,20 +132,26 @@ exports.syncCatalog = async (req, res) => {
       dishesSoFar: dishes.length,
     });
 
+    const { rowByProduct, takenUrls, removed, keptWithOrders } = await removeDiscontinuedDishes(eventId, dishes);
+
     for (let i = 0; i < dishes.length; i++) {
       const dish = dishes[i];
-      const { error } = await supabase.from('event_food_dishes').upsert(
-        {
-          event_id: eventId,
-          external_url: dish.external_url,
-          name: dish.name,
-          price: dish.price,
-          image_url: dish.image_url,
-          category: dish.category,
-          active: true,
-        },
-        { onConflict: 'event_id,external_url' },
-      );
+      const fields = {
+        name: dish.name,
+        price: dish.price,
+        image_url: dish.image_url,
+        category: dish.category,
+        active: true,
+      };
+      const row = rowByProduct.get(dish.external_id);
+      const { error } = row
+        ? await supabase
+          .from('event_food_dishes')
+          .update(takenUrls.has(dish.external_url) ? fields : { ...fields, external_url: dish.external_url })
+          .eq('id', row.id)
+        : await supabase
+          .from('event_food_dishes')
+          .upsert({ event_id: eventId, external_url: dish.external_url, ...fields }, { onConflict: 'event_id,external_url' });
       if (error) throw error;
 
       if (wantsStream && (i % 25 === 0 || i === dishes.length - 1)) {
@@ -98,20 +166,6 @@ exports.syncCatalog = async (req, res) => {
       }
     }
 
-    const { data: existing } = await supabase
-      .from('event_food_dishes')
-      .select('id, external_url')
-      .eq('event_id', eventId);
-
-    const toDeactivate = (existing || []).filter((row) => !externalUrls.includes(row.external_url));
-    if (toDeactivate.length > 0) {
-      const { error: deactivateError } = await supabase
-        .from('event_food_dishes')
-        .update({ active: false })
-        .in('id', toDeactivate.map((r) => r.id));
-      if (deactivateError) throw deactivateError;
-    }
-
     const { count } = await supabase
       .from('event_food_dishes')
       .select('*', { count: 'exact', head: true })
@@ -123,6 +177,8 @@ exports.syncCatalog = async (req, res) => {
       message: 'Catálogo sincronizado desde NoCocinoMás',
       percent: 100,
       synced: dishes.length,
+      removed,
+      keptWithOrders,
       activeCount: count ?? dishes.length,
       dishesSoFar: count ?? dishes.length,
     };
