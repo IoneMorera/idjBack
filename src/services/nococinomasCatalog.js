@@ -250,4 +250,4 @@ async function fetchAllDishes(onProgress) {
   return dishes;
 }
 
-module.exports = { fetchAllDishes, resolveProductIds, extractIdFromUrl };
+module.exports = { fetchAllDishes, resolveProductIds, extractIdFromUrl, normalizeName };
