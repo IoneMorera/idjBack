@@ -229,7 +229,7 @@ exports.getMyOrders = async (req, res) => {
 
     if (error) throw error;
 
-    const purchasedIds = await fetchPurchasedDishIds(eventId);
+    const purchased = await fetchPurchasedDishes(eventId);
     const orders = (items || []).map((row) => ({
       id: row.id,
       day: row.day,
@@ -237,7 +237,7 @@ exports.getMyOrders = async (req, res) => {
       quantity: row.quantity,
       created_at: row.created_at,
       updated_at: row.updated_at,
-      locked: purchasedIds.has(Number(row.event_food_dishes?.id)),
+      locked: isLineLocked(purchased, row.event_food_dishes?.id, row.created_at),
       dish: row.event_food_dishes,
     }));
 
@@ -279,18 +279,18 @@ exports.upsertOrder = async (req, res) => {
       return res.status(404).json({ message: 'Plato no encontrado en el catálogo del evento' });
     }
 
-    const purchasedIds = await fetchPurchasedDishIds(eventId);
-    if (purchasedIds.has(Number(dishId))) {
+    const purchased = await fetchPurchasedDishes(eventId);
+    if (purchased.has(Number(dishId))) {
       const { data: current } = await supabase
         .from('event_food_order_items')
-        .select('quantity')
+        .select('quantity, created_at')
         .eq('event_id', eventId)
         .eq('user_id', req.user.id)
         .eq('dish_id', dishId)
         .eq('day', day)
         .eq('meal', meal)
         .maybeSingle();
-      if (current && qty < current.quantity) {
+      if (current && isLineLocked(purchased, dishId, current.created_at) && qty < current.quantity) {
         return res.status(409).json({ message: 'Este plato ya se ha pedido y no se puede quitar' });
       }
     }
@@ -309,7 +309,7 @@ exports.upsertOrder = async (req, res) => {
         { onConflict: 'event_id,user_id,dish_id,day,meal' },
       )
       .select(`
-        id, day, meal, quantity,
+        id, day, meal, quantity, created_at,
         event_food_dishes ( id, name, price, category, image_url )
       `)
       .single();
@@ -323,7 +323,7 @@ exports.upsertOrder = async (req, res) => {
         day: item.day,
         meal: item.meal,
         quantity: item.quantity,
-        locked: purchasedIds.has(Number(dishId)),
+        locked: isLineLocked(purchased, dishId, item.created_at),
         dish: item.event_food_dishes,
       },
     });
@@ -343,7 +343,7 @@ exports.deleteOrderItem = async (req, res) => {
 
     const { data: item } = await supabase
       .from('event_food_order_items')
-      .select('id, user_id, dish_id')
+      .select('id, user_id, dish_id, created_at')
       .eq('id', itemId)
       .eq('event_id', eventId)
       .maybeSingle();
@@ -353,8 +353,8 @@ exports.deleteOrderItem = async (req, res) => {
       return res.status(403).json({ message: 'No puedes eliminar este pedido' });
     }
 
-    const purchasedIds = await fetchPurchasedDishIds(eventId);
-    if (purchasedIds.has(Number(item.dish_id))) {
+    const purchased = await fetchPurchasedDishes(eventId);
+    if (isLineLocked(purchased, item.dish_id, item.created_at)) {
       return res.status(409).json({ message: 'Este plato ya se ha pedido y no se puede eliminar' });
     }
 
@@ -369,24 +369,76 @@ exports.deleteOrderItem = async (req, res) => {
   }
 };
 
-async function fetchPurchasedDishIds(eventId) {
+async function fetchPurchasedDishes(eventId) {
   const { data, error } = await supabase
     .from('event_food_purchased_dishes')
-    .select('dish_id')
+    .select('dish_id, purchased_at')
     .eq('event_id', eventId);
   if (error) {
-    if (isMissingSchema(error)) return new Set();
+    if (isMissingSchema(error)) return new Map();
     throw error;
   }
-  return new Set((data || []).map((row) => Number(row.dish_id)));
+  return new Map((data || []).map((row) => [Number(row.dish_id), row.purchased_at]));
 }
+
+// Solo se bloquean las líneas que ya existían cuando el plato se marcó como pedido.
+function isLineLocked(purchased, dishId, createdAt) {
+  const purchasedAt = purchased.get(Number(dishId));
+  if (!purchasedAt) return false;
+  if (!createdAt) return true;
+  return new Date(createdAt).getTime() <= new Date(purchasedAt).getTime();
+}
+
+function parsePurchasedRequest(req) {
+  const eventId = Number(req.params.eventId);
+  const names = Array.isArray(req.body?.names)
+    ? req.body.names.map((name) => String(name || '').trim()).filter(Boolean)
+    : [];
+  return { eventId, names };
+}
+
+async function findDishIdsByName(eventId, names) {
+  const wanted = new Set(names.map((name) => name.toLowerCase()));
+  const { data: dishes, error } = await supabase
+    .from('event_food_dishes')
+    .select('id, name')
+    .eq('event_id', eventId);
+  if (error) throw error;
+  return (dishes || [])
+    .filter((dish) => wanted.has(String(dish.name || '').trim().toLowerCase()))
+    .map((dish) => dish.id);
+}
+
+exports.getPurchasedDishes = async (req, res) => {
+  try {
+    const eventId = Number(req.params.eventId);
+    if (!Number.isInteger(eventId)) return res.status(400).json({ message: 'Evento no válido' });
+
+    const { data, error } = await supabase
+      .from('event_food_purchased_dishes')
+      .select('dish_id, purchased_at, event_food_dishes ( name )')
+      .eq('event_id', eventId);
+    if (error) {
+      if (isMissingSchema(error)) return res.json({ dishes: [] });
+      throw error;
+    }
+
+    res.json({
+      dishes: (data || []).map((row) => ({
+        dishId: row.dish_id,
+        name: row.event_food_dishes?.name || '',
+        purchasedAt: row.purchased_at,
+      })),
+    });
+  } catch (error) {
+    console.error('Error al obtener platos pedidos:', error);
+    res.status(500).json({ message: 'Error interno del servidor' });
+  }
+};
 
 exports.markPurchasedDishes = async (req, res) => {
   try {
-    const eventId = Number(req.params.eventId);
-    const names = Array.isArray(req.body?.names)
-      ? req.body.names.map((name) => String(name || '').trim()).filter(Boolean)
-      : [];
+    const { eventId, names } = parsePurchasedRequest(req);
     if (!Number.isInteger(eventId) || names.length === 0) {
       return res.status(400).json({ message: 'Indica los platos que se han pedido' });
     }
@@ -394,16 +446,9 @@ exports.markPurchasedDishes = async (req, res) => {
     const event = await getEventById(eventId);
     if (!event) return res.status(404).json({ message: 'Evento no encontrado' });
 
-    const wanted = new Set(names.map((name) => name.toLowerCase()));
-    const { data: dishes, error: dishError } = await supabase
-      .from('event_food_dishes')
-      .select('id, name')
-      .eq('event_id', eventId);
-    if (dishError) throw dishError;
-
-    const rows = (dishes || [])
-      .filter((dish) => wanted.has(String(dish.name || '').trim().toLowerCase()))
-      .map((dish) => ({ event_id: eventId, dish_id: dish.id }));
+    const purchasedAt = new Date().toISOString();
+    const rows = (await findDishIdsByName(eventId, names))
+      .map((dishId) => ({ event_id: eventId, dish_id: dishId, purchased_at: purchasedAt }));
 
     if (!rows.length) {
       return res.json({ purchased: 0 });
@@ -422,6 +467,35 @@ exports.markPurchasedDishes = async (req, res) => {
     res.json({ purchased: rows.length });
   } catch (error) {
     console.error('Error al marcar platos pedidos:', error);
+    res.status(500).json({ message: 'Error interno del servidor' });
+  }
+};
+
+exports.unmarkPurchasedDishes = async (req, res) => {
+  try {
+    const { eventId, names } = parsePurchasedRequest(req);
+    if (!Number.isInteger(eventId) || names.length === 0) {
+      return res.status(400).json({ message: 'Indica los platos que quieres desmarcar' });
+    }
+
+    const dishIds = await findDishIdsByName(eventId, names);
+    if (!dishIds.length) {
+      return res.json({ removed: 0 });
+    }
+
+    const { error } = await supabase
+      .from('event_food_purchased_dishes')
+      .delete()
+      .eq('event_id', eventId)
+      .in('dish_id', dishIds);
+    if (error) {
+      if (isMissingSchema(error)) return res.json({ removed: 0 });
+      throw error;
+    }
+
+    res.json({ removed: dishIds.length });
+  } catch (error) {
+    console.error('Error al desmarcar platos pedidos:', error);
     res.status(500).json({ message: 'Error interno del servidor' });
   }
 };
